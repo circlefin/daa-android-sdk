@@ -122,10 +122,44 @@ internal interface AuthKeyBackend {
     ): AuthKeyRegisteredKey?
 
     /**
+     * Delete the key under [identity] and every piece of local state kept for it. Succeeds when
+     * nothing is there. Local only: nothing is revoked with Circle. Any failure is reported as
+     * [com.circle.daa.sdk.DaaSecureKeyError.KeyAccessFailed] and is completed by calling again.
+     */
+    suspend fun deleteKey(identity: DaaAuthKeyIdentity)
+
+    /**
+     * The add-a-device code secret stored for the key under [identity], creating and storing 32
+     * random bytes when none is stored or the stored record can't be read for this exact key. Needs
+     * no user authentication. Throws [com.circle.daa.sdk.DaaSecureKeyError.ResolutionRequired]
+     * without writing when the key under the alias is no longer [expectedPublicKeySpki],
+     * [com.circle.daa.sdk.DaaSecureKeyError.SecureHardwareUnavailable] when the Keystore fails, and
+     * [com.circle.daa.sdk.DaaSecureKeyError.KeyAccessFailed] when the secret can't be read or
+     * stored. Neither failure replaces a stored secret.
+     */
+    suspend fun codeSecret(
+        identity: DaaAuthKeyIdentity,
+        expectedPublicKeySpki: ByteArray,
+    ): ByteArray
+
+    /**
+     * Delete the code secret stored for the key under [identity], only when it equals [secret].
+     * Anything else (no key, no record, a different or unreadable secret) is left as it is. Throws
+     * [com.circle.daa.sdk.DaaSecureKeyError.SecureHardwareUnavailable] when the Keystore fails and
+     * [com.circle.daa.sdk.DaaSecureKeyError.KeyAccessFailed] when a matching secret can't be deleted.
+     */
+    suspend fun deleteCodeSecret(
+        identity: DaaAuthKeyIdentity,
+        secret: ByteArray,
+    )
+
+    /**
      * Sign exact validated compact-JWS bytes, rechecking malformed and expired input immediately
      * before signing. [operation] is the already-validated operation discriminator (e.g.
      * `transfer`, `register_device_key`); a prompting backend shows its consent prompt over
-     * [activity] and derives all of the prompt text from [operation].
+     * [activity] and derives the prompt label from [operation]. [promptMatchingCode] is the
+     * six-digit code an `approve_device` prompt shows, already verified against the request body
+     * and its code seal; it is null for every other operation.
      *
      * Signs only with the key whose DER SPKI is [expectedPublicKeySpki] -- the key the caller
      * authorized. The private key that signs and the certificate compared against the expected
@@ -139,6 +173,7 @@ internal interface AuthKeyBackend {
         message: ByteArray,
         activity: FragmentActivity,
         operation: String,
+        promptMatchingCode: String?,
         expectedPublicKeySpki: ByteArray,
     ): ByteArray
 }

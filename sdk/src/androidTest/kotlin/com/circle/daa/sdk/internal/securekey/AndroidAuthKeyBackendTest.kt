@@ -20,6 +20,8 @@ package com.circle.daa.sdk.internal.securekey
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
@@ -36,6 +38,7 @@ import com.circle.daa.sdk.DaaEnvironment
 import com.circle.daa.sdk.DaaSecureKey
 import com.circle.daa.sdk.DaaSecureKeyError
 import com.circle.daa.sdk.DaaSecureKeyException
+import com.circle.daa.sdk.internal.authkey.Base64Url
 import com.circle.daa.sdk.internal.authkey.P256PublicKeyEncoding
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -107,6 +110,16 @@ class AndroidAuthKeyBackendTest {
                 if (store.containsAlias(macAlias)) store.deleteEntry(macAlias)
             }
             failures.capture {
+                val secretKeyAlias = codeSecretKeyAlias(identity.alias)
+                if (store.containsAlias(secretKeyAlias)) store.deleteEntry(secretKeyAlias)
+            }
+            failures.capture {
+                check(
+                    NoBackupMetadataStore(context, CODE_SECRET_FILE)
+                        .edit().remove(identity.alias).commit(),
+                )
+            }
+            failures.capture {
                 check(
                     NoBackupMetadataStore(context, METADATA_FILE)
                         .edit().remove(identity.alias).commit(),
@@ -150,10 +163,15 @@ class AndroidAuthKeyBackendTest {
         error("Unable to clear managed-device lock screen: $output")
     }
 
-    private fun testIdentity(): DaaAuthKeyIdentity =
+    /**
+     * Production by default: the development Keystore profile never applies there, so every test that
+     * branches on [probeIsHardwareBacked] keeps asserting the real hardware requirement, even on a
+     * debuggable emulator. Only the development-profile tests ask for Sandbox.
+     */
+    private fun testIdentity(environment: DaaEnvironment = DaaEnvironment.Production): DaaAuthKeyIdentity =
         DaaAuthKeyIdentity(
             appId = "instrumentation",
-            environment = DaaEnvironment.Sandbox,
+            environment = environment,
             installationId = UUID.randomUUID(),
         ).also(testIdentities::add)
 
@@ -187,6 +205,20 @@ class AndroidAuthKeyBackendTest {
             @Suppress("DEPRECATION")
             info.isInsideSecureHardware
         }
+    }
+
+    /**
+     * An identity whose key this device can create: Production on a hardware-backed keystore, else
+     * Sandbox under the emulator's development profile (the test APK is debuggable). For tests of
+     * storage next to the key, where the key's tier does not matter.
+     */
+    private fun keystoreTestIdentity(context: Context): DaaAuthKeyIdentity {
+        if (probeIsHardwareBacked(context)) return testIdentity()
+        assumeTrue(
+            "Requires a hardware-backed keystore or the emulator development profile",
+            Build.HARDWARE in EMULATOR_HARDWARE,
+        )
+        return testIdentity(DaaEnvironment.Sandbox)
     }
 
     private fun shell(command: String): String =
@@ -624,6 +656,325 @@ class AndroidAuthKeyBackendTest {
         }
 
     @Test
+    fun aDeletionThatStoppedAfterTheKeyLeavesNothingReusableAndCanBeFinished(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            assumeTrue("Requires a hardware-backed keystore", probeIsHardwareBacked(context))
+            val identity = testIdentity()
+            val backend = AndroidAuthKeyBackend(context)
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val metadata = NoBackupMetadataStore(context, METADATA_FILE)
+            val registrations = NoBackupMetadataStore(context, REGISTRATION_FILE)
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            val deleted = backend.publicKeySpki(identity)
+            backend.recordRegistration(
+                identity,
+                AuthKeyProtectionMode.DeviceUnlocked,
+                AuthKeyRegistrationRecord(UUID.randomUUID().toString(), UUID.randomUUID().toString(), 1L),
+                deleted,
+            )
+
+            // A deletion that stopped right after the key: the marker, metadata and HMAC key remain.
+            store.deleteEntry(identity.alias)
+            assertTrue(registrations.contains(identity.alias))
+            assertTrue(store.containsAlias(registrationMacAlias(identity.alias)))
+
+            // Nothing left behind is reused: no registration is reported, and resolution mints a new key
+            // after clearing the old key's marker.
+            assertNull(backend.registeredAuthKey(identity, AuthKeyProtectionMode.DeviceUnlocked))
+            assertEquals(
+                DaaAuthKeyResolution.Created,
+                backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked).resolution,
+            )
+            assertFalse(deleted.contentEquals(backend.publicKeySpki(identity)))
+            assertFalse(registrations.contains(identity.alias))
+
+            // Calling delete again finishes the job.
+            backend.deleteKey(identity)
+            assertFalse(store.containsAlias(identity.alias))
+            assertFalse(store.containsAlias(registrationMacAlias(identity.alias)))
+            assertFalse(metadata.contains(identity.alias))
+            assertFalse(registrations.contains(identity.alias))
+        }
+
+    @Test
+    fun deleteKeyRemovesEveryLocalTraceAndIsIdempotent(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            assumeTrue("Requires a hardware-backed keystore", probeIsHardwareBacked(context))
+            val identity = testIdentity()
+            val backend = AndroidAuthKeyBackend(context)
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val metadata = NoBackupMetadataStore(context, METADATA_FILE)
+            val registrations = NoBackupMetadataStore(context, REGISTRATION_FILE)
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            val forgotten = backend.publicKeySpki(identity)
+            backend.recordRegistration(
+                identity,
+                AuthKeyProtectionMode.DeviceUnlocked,
+                AuthKeyRegistrationRecord(UUID.randomUUID().toString(), UUID.randomUUID().toString(), 1L),
+                forgotten,
+            )
+            // Only an older SDK writes the legacy protection record, so seed one to prove it is deleted too.
+            val legacyMetadata = NoBackupMetadataStore(context, LEGACY_METADATA_FILE)
+            assertTrue(legacyMetadata.edit().putString(identity.alias, "legacy").commit())
+            assertTrue(legacyMetadata.contains(identity.alias))
+
+            backend.deleteKey(identity)
+            backend.deleteKey(identity)
+
+            assertFalse(store.containsAlias(identity.alias))
+            assertFalse(store.containsAlias(registrationMacAlias(identity.alias)))
+            assertFalse(metadata.contains(identity.alias))
+            assertFalse(legacyMetadata.contains(identity.alias))
+            assertFalse(registrations.contains(identity.alias))
+            assertNull(backend.registeredAuthKey(identity, AuthKeyProtectionMode.DeviceUnlocked))
+            assertEquals(
+                DaaAuthKeyResolution.Created,
+                backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked).resolution,
+            )
+            assertFalse(forgotten.contentEquals(backend.publicKeySpki(identity)))
+        }
+
+    @Test
+    fun codeSecretSurvivesARestartAndIsDeletedOnlyByItsOwnValue(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            val identity = keystoreTestIdentity(context)
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val codeSecrets = NoBackupMetadataStore(context, CODE_SECRET_FILE)
+            AndroidAuthKeyBackend(context).resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            val spki = AndroidAuthKeyBackend(context).publicKeySpki(identity)
+
+            val secret = AndroidAuthKeyBackend(context).codeSecret(identity, spki)
+            assertEquals(32, secret.size)
+            // Encrypted at rest: the stored record does not carry the secret's encoding.
+            val record = codeSecrets.all.getValue(identity.alias)
+            assertFalse(record.contains(Base64Url.encode(secret)))
+            // A new backend is a restart: only the stored record and the Keystore key are left.
+            assertArrayEquals(secret, AndroidAuthKeyBackend(context).codeSecret(identity, spki))
+            assertEquals(record, codeSecrets.all[identity.alias])
+
+            val different = secret.copyOf().also { it[0] = (it[0] + 1).toByte() }
+            AndroidAuthKeyBackend(context).deleteCodeSecret(identity, different)
+            assertEquals(record, codeSecrets.all[identity.alias])
+            AndroidAuthKeyBackend(context).deleteCodeSecret(identity, secret)
+            assertFalse(codeSecrets.contains(identity.alias))
+            assertFalse(secret.contentEquals(AndroidAuthKeyBackend(context).codeSecret(identity, spki)))
+
+            AndroidAuthKeyBackend(context).deleteKey(identity)
+            assertFalse(codeSecrets.contains(identity.alias))
+            assertFalse(store.containsAlias(codeSecretKeyAlias(identity.alias)))
+        }
+
+    @Test
+    fun codeSecretReplacesACorruptOrForeignRecord(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            val first = keystoreTestIdentity(context)
+            val second = keystoreTestIdentity(context)
+            val backend = AndroidAuthKeyBackend(context)
+            val codeSecrets = NoBackupMetadataStore(context, CODE_SECRET_FILE)
+            backend.resolveOrCreate(first, AuthKeyProtectionMode.DeviceUnlocked)
+            backend.resolveOrCreate(second, AuthKeyProtectionMode.DeviceUnlocked)
+            val firstSecret = backend.codeSecret(first, backend.publicKeySpki(first))
+            backend.codeSecret(second, backend.publicKeySpki(second))
+
+            listOf(
+                // Copied from another key.
+                codeSecrets.all.getValue(first.alias),
+                "not a record",
+                "v9:x:y",
+            ).forEach { corrupt ->
+                assertTrue(codeSecrets.edit().putString(second.alias, corrupt).commit())
+                val replacement = backend.codeSecret(second, backend.publicKeySpki(second))
+                assertEquals(32, replacement.size)
+                assertFalse(firstSecret.contentEquals(replacement))
+                assertFalse(corrupt == codeSecrets.all[second.alias])
+                assertArrayEquals(replacement, backend.codeSecret(second, backend.publicKeySpki(second)))
+            }
+        }
+
+    @Test
+    fun anUnparsableCodeSecretFileIsReplacedAndBlocksNeitherTheSecretNorANewKey(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            val identity = keystoreTestIdentity(context)
+            val backend = AndroidAuthKeyBackend(context)
+            val file = File(context.noBackupFilesDir, CODE_SECRET_FILE)
+            // A malformed \uXXXX escape makes java.util.Properties throw on load.
+            val unparsable = "x=\\uZZZZ\n"
+
+            // Minting a key clears its code-secret record, so this must not fail on the file.
+            file.writeText(unparsable)
+            assertEquals(
+                DaaAuthKeyResolution.Created,
+                backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked).resolution,
+            )
+            val spki = backend.publicKeySpki(identity)
+
+            file.writeText(unparsable)
+            val secret = backend.codeSecret(identity, spki)
+            assertEquals(32, secret.size)
+            // The write replaced the file, so the secret now reads back.
+            assertArrayEquals(secret, AndroidAuthKeyBackend(context).codeSecret(identity, spki))
+
+            file.writeText(unparsable)
+            backend.deleteCodeSecret(identity, secret)
+            backend.deleteKey(identity)
+        }
+
+    @Test
+    fun anUnreadableCodeSecretFileFailsAndKeepsTheStoredSecret(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            val identity = keystoreTestIdentity(context)
+            val backend = AndroidAuthKeyBackend(context)
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            val spki = backend.publicKeySpki(identity)
+            val secret = backend.codeSecret(identity, spki)
+            val file = File(context.noBackupFilesDir, CODE_SECRET_FILE)
+            val contents = file.readBytes()
+
+            try {
+                // The directory stays writable, so a store that read this file as empty could replace it.
+                assertTrue(file.setReadable(false, false))
+                assumeTrue("Requires file permissions to be enforced (not root)", !file.canRead())
+                val failure =
+                    try {
+                        backend.codeSecret(identity, spki)
+                        null
+                    } catch (error: DaaSecureKeyException) {
+                        error
+                    }
+                assertEquals(DaaSecureKeyError.KeyAccessFailed, failure?.error)
+                assertTrue(
+                    runCatching { NoBackupMetadataStore(context, CODE_SECRET_FILE, discardMalformed = true).all }
+                        .exceptionOrNull() is IllegalStateException,
+                )
+            } finally {
+                assertTrue(file.setReadable(true, true))
+            }
+
+            assertArrayEquals(contents, file.readBytes())
+            assertArrayEquals(secret, backend.codeSecret(identity, spki))
+        }
+
+    @Test
+    fun onlyAStoreThatOptsInDiscardsAnUnparsableFile() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "com.circle.daa.authkey.test.${UUID.randomUUID()}"
+        val file = File(context.noBackupFilesDir, name)
+        try {
+            file.writeText("x=\\uZZZZ\n")
+            // A protection record or registration marker is never silently dropped.
+            val strict = NoBackupMetadataStore(context, name)
+            assertTrue(runCatching { strict.all }.exceptionOrNull() is IllegalStateException)
+            assertTrue(
+                runCatching { strict.edit().putString("k", "v").commit() }.exceptionOrNull() is IllegalStateException,
+            )
+
+            val discarding = NoBackupMetadataStore(context, name, discardMalformed = true)
+            assertTrue(discarding.all.isEmpty())
+            assertTrue(discarding.edit().putString("k", "v").commit())
+            assertEquals(mapOf("k" to "v"), discarding.all)
+            assertEquals(mapOf("k" to "v"), strict.all)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun aNewKeyUnderTheAliasStartsWithoutTheOldCodeSecret(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            val identity = keystoreTestIdentity(context)
+            val backend = AndroidAuthKeyBackend(context)
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val codeSecrets = NoBackupMetadataStore(context, CODE_SECRET_FILE)
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            val old = backend.codeSecret(identity, backend.publicKeySpki(identity))
+
+            // The key is lost without deleteKey running (a deletion that stopped after the key).
+            store.deleteEntry(identity.alias)
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+
+            assertFalse(codeSecrets.contains(identity.alias))
+            assertFalse(old.contentEquals(backend.codeSecret(identity, backend.publicKeySpki(identity))))
+        }
+
+    @Test
+    fun deleteKeyReportsAStorageFailureAsKeyAccessFailedAndARetryFinishesIt(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            assumeTrue("Requires a hardware-backed keystore", probeIsHardwareBacked(context))
+            val identity = testIdentity()
+            val backend = AndroidAuthKeyBackend(context)
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            backend.resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            // Recording a registration creates the marker's HMAC key.
+            backend.recordRegistration(
+                identity,
+                AuthKeyProtectionMode.DeviceUnlocked,
+                AuthKeyRegistrationRecord(UUID.randomUUID().toString(), UUID.randomUUID().toString(), 1L),
+                backend.publicKeySpki(identity),
+            )
+            assertTrue(store.containsAlias(registrationMacAlias(identity.alias)))
+            // With no legacy record and a read-only directory, removing the alias must write a new file
+            // there, which every AtomicFile version fails to create, so commit() returns false.
+            val directory = context.noBackupFilesDir
+            File(directory, LEGACY_METADATA_FILE).delete()
+
+            try {
+                assertTrue(directory.setWritable(false))
+                assumeTrue("Requires file permissions to be enforced (not root)", !directory.canWrite())
+                val failure =
+                    try {
+                        backend.deleteKey(identity)
+                        null
+                    } catch (error: DaaSecureKeyException) {
+                        error
+                    }
+                assertEquals(DaaSecureKeyError.KeyAccessFailed, failure?.error)
+                // The key goes first, so it is already gone when a metadata step fails, and the
+                // authenticator goes last, so it survives until every marker it authenticated is gone.
+                assertFalse(store.containsAlias(identity.alias))
+                assertTrue(store.containsAlias(registrationMacAlias(identity.alias)))
+            } finally {
+                assertTrue(directory.setWritable(true))
+            }
+
+            backend.deleteKey(identity)
+            assertFalse(store.containsAlias(registrationMacAlias(identity.alias)))
+            assertFalse(NoBackupMetadataStore(context, METADATA_FILE).contains(identity.alias))
+            assertNull(backend.registeredAuthKey(identity, AuthKeyProtectionMode.DeviceUnlocked))
+        }
+
+    @Test
     fun signDerRefusesAKeyOtherThanTheOneAuthorized(): Unit =
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
@@ -652,6 +1003,7 @@ class AndroidAuthKeyBackendTest {
                         ByteArray(0),
                         activity,
                         "get_device_context",
+                        null,
                         other,
                     )
                     null
@@ -794,6 +1146,130 @@ class AndroidAuthKeyBackendTest {
             assertFalse(registrations.contains(identity.alias))
         }
 
+    @Test
+    fun developmentProfileAcceptsASoftwareKeyOnlyWhileEveryConditionHolds(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            assumeTrue("Development profile is emulator-only", Build.HARDWARE in EMULATOR_HARDWARE)
+            assumeTrue("Requires the emulator's software keystore", !probeIsHardwareBacked(context))
+            val identity = testIdentity(DaaEnvironment.Sandbox)
+
+            val created =
+                AndroidAuthKeyBackend(context)
+                    .resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            assertEquals(DaaAuthKeyResolution.Created, created.resolution)
+
+            // An unregistered existing key also resolves as Created, so the resolution alone cannot show that the
+            // key was reloaded through validateExisting. The same SPKI from a fresh backend shows it was.
+            val reloaded =
+                AndroidAuthKeyBackend(context)
+                    .resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+            assertEquals(DaaAuthKeyResolution.Created, reloaded.resolution)
+            assertArrayEquals(created.publicKeySpki, reloaded.publicKeySpki)
+
+            // The profile is evaluated on every load, so once the app no longer reports itself debuggable the
+            // same software key is refused, and left in place rather than deleted.
+            val error =
+                try {
+                    AndroidAuthKeyBackend(NonDebuggableAppContext(context))
+                        .resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+                    null
+                } catch (caught: DaaSecureKeyException) {
+                    caught
+                }
+            assertEquals(DaaSecureKeyError.SecureHardwareUnavailable, error?.error)
+            assertTrue(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.containsAlias(identity.alias))
+        }
+
+    /**
+     * The development profile on the path applications actually take: a `UserPresence` key. Creating and
+     * reloading one needs no biometric prompt, only an enrolled strong biometric, so this runs whenever the
+     * emulator has a fingerprint enrolled. It pins what `validateExisting` asserts on the emulator's software
+     * KeyMint: per-use authentication and, on API 30+, exactly `AUTH_BIOMETRIC_STRONG`.
+     */
+    @Test
+    fun developmentProfileKeepsTheUserPresencePolicyOnASoftwareKey(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Development profile is emulator-only", Build.HARDWARE in EMULATOR_HARDWARE)
+            assumeTrue("Requires the emulator's software keystore", !probeIsHardwareBacked(context))
+            assumeTrue(
+                "Requires an enrolled strong biometric",
+                BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+                    BiometricManager.BIOMETRIC_SUCCESS,
+            )
+            val identity = testIdentity(DaaEnvironment.Sandbox)
+
+            val created =
+                AndroidAuthKeyBackend(context)
+                    .resolveOrCreate(identity, AuthKeyProtectionMode.UserPresence)
+            val reloaded =
+                AndroidAuthKeyBackend(context)
+                    .resolveOrCreate(identity, AuthKeyProtectionMode.UserPresence)
+            assertArrayEquals(created.publicKeySpki, reloaded.publicKeySpki)
+
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val key = store.getKey(identity.alias, null) as PrivateKey
+            val info = KeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java)
+            assertTrue(info.isUserAuthenticationRequired)
+            assertTrue(isAuthenticationPerUse(info.userAuthenticationValidityDurationSeconds))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                assertEquals(KeyProperties.AUTH_BIOMETRIC_STRONG, info.userAuthenticationType)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertEquals(KeyProperties.SECURITY_LEVEL_SOFTWARE, info.securityLevel)
+            }
+
+            val error =
+                try {
+                    AndroidAuthKeyBackend(NonDebuggableAppContext(context))
+                        .resolveOrCreate(identity, AuthKeyProtectionMode.UserPresence)
+                    null
+                } catch (caught: DaaSecureKeyException) {
+                    caught
+                }
+            assertEquals(DaaSecureKeyError.SecureHardwareUnavailable, error?.error)
+        }
+
+    /**
+     * The backend reads `Build.HARDWARE` itself, so this covers the two conditions a test can vary on one
+     * emulator. `DevelopmentKeystoreProfileTest` covers non-emulator hardware.
+     */
+    @Test
+    fun developmentProfileNeverAppliesToProductionOrANonDebuggableApp(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            assumeTrue("Device or emulator must have a secure lock screen", keyguard.isDeviceSecure)
+            assumeTrue("Device-unlocked keys require API 28", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            assumeTrue("Requires a software keystore to exercise the refusal", !probeIsHardwareBacked(context))
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val cases =
+                listOf(
+                    testIdentity(DaaEnvironment.Production) to true,
+                    testIdentity(DaaEnvironment.Sandbox) to false,
+                )
+
+            for ((identity, appDebuggable) in cases) {
+                val host = if (appDebuggable) context else NonDebuggableAppContext(context)
+                val error =
+                    try {
+                        AndroidAuthKeyBackend(host)
+                            .resolveOrCreate(identity, AuthKeyProtectionMode.DeviceUnlocked)
+                        null
+                    } catch (caught: DaaSecureKeyException) {
+                        caught
+                    }
+                assertEquals(DaaSecureKeyError.SecureHardwareUnavailable, error?.error)
+                assertFalse(store.containsAlias(identity.alias))
+            }
+        }
+
     /**
      * The biometric consent prompt must state the operation being authorized as a human-readable
      * label — never the raw wire discriminator — and every piece of its text is SDK-set: there is
@@ -817,14 +1293,81 @@ class AndroidAuthKeyBackendTest {
         assertNull(transfer.description)
     }
 
+    /**
+     * DAE-4889: the approval prompt shows the matching code the user compares with the new
+     * device's screen, and the denial prompt shows its label and no code. Asserted on the real
+     * `PromptInfo` the backend passes to `BiometricPrompt`.
+     */
+    @Test
+    fun deviceApprovalPromptShowsTheMatchingCode() {
+        val approval = biometricPromptInfo("approve_device", "032286")
+        assertEquals("Authorizing: device approval (032 286)", approval.title)
+        assertEquals("Cancel", approval.negativeButtonText)
+        assertNull(approval.subtitle)
+        assertNull(approval.description)
+
+        val denial = biometricPromptInfo("deny_device")
+        assertEquals("Authorizing: device denial", denial.title)
+        assertNull(denial.subtitle)
+        assertNull(denial.description)
+    }
+
+    /**
+     * An approval prompt without its code would ask the user to approve with nothing to compare,
+     * so the backend refuses before touching the Keystore or showing any prompt.
+     */
+    @Test
+    fun deviceApprovalWithoutACodeIsRefusedBeforeSigning(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            lateinit var activity: FragmentActivity
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { activity = FragmentActivity() }
+
+            val error =
+                try {
+                    AndroidAuthKeyBackend(context).signDer(
+                        testIdentity(),
+                        AuthKeyProtectionMode.UserPresence,
+                        ByteArray(0),
+                        activity,
+                        "approve_device",
+                        null,
+                        ByteArray(0),
+                    )
+                    null
+                } catch (caught: DaaSecureKeyException) {
+                    caught
+                }
+
+            assertEquals(DaaSecureKeyError.InvalidSigningInput, error?.error)
+        }
+
+    /**
+     * The test APK is always debuggable. This wraps the application context and reports the same app with
+     * `FLAG_DEBUGGABLE` cleared, so a test can show the development profile refusing a key once that condition
+     * stops holding. The backend reads the flag through `applicationContext`, so that returns the wrapper too.
+     */
+    private class NonDebuggableAppContext(
+        base: Context,
+    ) : ContextWrapper(base.applicationContext) {
+        override fun getApplicationContext(): Context = this
+
+        override fun getApplicationInfo(): ApplicationInfo =
+            ApplicationInfo(baseContext.applicationInfo).apply {
+                flags = flags and ApplicationInfo.FLAG_DEBUGGABLE.inv()
+            }
+    }
+
     private companion object {
+        /** The Android Emulator's `Build.HARDWARE` values, matching the backend's development profile. */
+        val EMULATOR_HARDWARE = setOf("ranchu", "goldfish")
         const val CONFIGURE_TEST_LOCK_ARGUMENT = "configureTestLock"
         const val MANAGED_DEVICE_PIN = "34263426"
         const val METADATA_FILE = "com.circle.daa.authkey.protection.v2"
         const val LEGACY_METADATA_FILE = "com.circle.daa.authkey.protection.v1"
         const val REGISTRATION_FILE = "com.circle.daa.authkey.registration.v1"
+        const val CODE_SECRET_FILE = "com.circle.daa.authkey.code-secret.v1"
         const val LOCK_SCREEN_ATTEMPTS = 100
         const val LOCK_SCREEN_POLL_MILLIS = 100L
-        val EMULATOR_HARDWARE = setOf("ranchu", "goldfish")
     }
 }

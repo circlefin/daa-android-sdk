@@ -88,16 +88,59 @@ class DaaRegistrationAuthorizationSigningInputTest {
     }
 
     @Test
-    fun `binds the literal device key registration path`() {
-        val payload = flowPayload()
+    fun `binds the literal typed key registration path`() {
+        val flow = flowPayload()
+        val device = devicePayload()
 
-        assertTrue(payload.contains("\"canonical_path\":\"/v1/accounts/auth/deviceKeyRegistration\""))
+        listOf(flow, device).forEach { payload ->
+            assertTrue(payload.contains("\"canonical_path\":\"/v1/accounts/auth/keys\""))
+            assertTrue(payload.contains("\"discriminator\":\"register_device_key\""))
+            assertTrue(payload.contains("\"schema_version\":3"))
+        }
         assertTrue(
-            DaaRegistrationAuthorizationSigningInputValidator.valid(
-                signingInput(payload, flowHeader()),
-                TEST_NOW,
-            ),
+            DaaRegistrationAuthorizationSigningInputValidator.valid(signingInput(flow, flowHeader()), TEST_NOW),
         )
+        assertTrue(
+            DaaRegistrationAuthorizationSigningInputValidator.valid(signingInput(device, deviceHeader()), TEST_NOW),
+        )
+    }
+
+    @Test
+    fun `rejects the device key operation on any other path discriminator or schema version`() {
+        val legacy =
+            mapOf(
+                "canonical_path" to "\"/v1/accounts/auth/deviceKeyRegistration\"",
+                "discriminator" to "\"device_key_registration.v1\"",
+                "schema_version" to "1",
+            )
+        val overrides =
+            listOf(
+                legacy,
+                mapOf("canonical_path" to "\"/v1/accounts/auth/deviceKeyRegistration\""),
+                mapOf("discriminator" to "\"device_key_registration.v1\""),
+                mapOf("schema_version" to "1"),
+                mapOf("schema_version" to "2"),
+                mapOf("schema_version" to "\"3\""),
+                mapOf("schema_version" to "3.5"),
+                mapOf("discriminator" to "\"register_passkey\""),
+                mapOf("canonical_path" to "\"/v1/accounts/auth/keys/\""),
+                mapOf("canonical_path" to "\"/v1/accounts/auth/Keys\""),
+                mapOf("canonical_path" to "\"/v1/accounts/auth/%6Beys\""),
+                mapOf("method" to "\"PUT\""),
+            )
+
+        overrides.forEach { override ->
+            listOf(
+                signingInput(payload(flowClaims() + override), flowHeader()),
+                signingInput(payload((flowClaims() + override).filterKeys { it in DEVICE_CLAIMS }), deviceHeader()),
+            ).forEach { input ->
+                assertEquals(
+                    DaaSecureKeyError.InvalidSigningInput,
+                    DaaRegistrationAuthorizationSigningInputValidator.error(input, TEST_NOW),
+                    String(input),
+                )
+            }
+        }
     }
 
     @Test
@@ -107,7 +150,7 @@ class DaaRegistrationAuthorizationSigningInputTest {
                 signingInput(flowPayload(), headerWithKid()),
                 signingInput(
                     flowPayload().replace(
-                        "/v1/accounts/auth/deviceKeyRegistration",
+                        "/v1/accounts/auth/keys",
                         "/v1/accounts/auth/sessions",
                     ),
                     flowHeader(),
@@ -332,9 +375,9 @@ class DaaRegistrationAuthorizationSigningInputTest {
             "aud" to "\"circle-digital-asset-accounts\"",
             "auth_key_thumbprint" to "\"$DIGEST32\"",
             "body_sha256" to "\"$DIGEST32\"",
-            "canonical_path" to "\"/v1/accounts/auth/deviceKeyRegistration\"",
+            "canonical_path" to "\"/v1/accounts/auth/keys\"",
             "code_verifier_sha256" to "\"$DIGEST32\"",
-            "discriminator" to "\"device_key_registration.v1\"",
+            "discriminator" to "\"register_device_key\"",
             "exp" to "$exp",
             "iat" to "$iat",
             "idempotency_key" to "\"$IDEMPOTENCY_KEY\"",
@@ -342,7 +385,7 @@ class DaaRegistrationAuthorizationSigningInputTest {
             "method" to "\"POST\"",
             "profile_id" to "\"$PROFILE_ID\"",
             "registration_handle_sha256" to "\"$DIGEST32\"",
-            "schema_version" to "1",
+            "schema_version" to "3",
         )
 
     private fun payload(claims: Map<String, String>): String =

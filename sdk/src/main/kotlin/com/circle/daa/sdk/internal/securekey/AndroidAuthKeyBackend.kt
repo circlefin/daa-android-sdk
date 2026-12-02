@@ -21,6 +21,7 @@ package com.circle.daa.sdk.internal.securekey
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
@@ -35,6 +36,7 @@ import com.circle.daa.sdk.DaaAuthKeyIdentity
 import com.circle.daa.sdk.DaaAuthKeyResolution
 import com.circle.daa.sdk.DaaDeviceAuthorizationSigningInputValidator
 import com.circle.daa.sdk.DaaDeviceAuthorizationValidation
+import com.circle.daa.sdk.DaaEnvironment
 import com.circle.daa.sdk.DaaRegistrationAuthorizationSigningInputValidator
 import com.circle.daa.sdk.DaaSecureKeyError
 import com.circle.daa.sdk.DaaSecureKeyException
@@ -63,14 +65,15 @@ import javax.crypto.SecretKey
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val REGISTRATION_MAC_KEYSTORE_PROVIDER = "AndroidKeyStore"
+private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
 private const val REGISTRATION_MAC_ALGORITHM = "HmacSHA256"
 
 /**
  * Non-exportable Keystore alias for [alias]'s registration-marker authenticator. Stable across
  * every AuthKey minted under the same alias: the marker's own key-binding field, not this MAC key,
  * ties a tag to one specific key generation (see [registrationMac]), so this key is never
- * recreated or deleted when the AuthKey it accompanies is replaced.
+ * recreated or deleted when the AuthKey it accompanies is replaced. Only an explicit local reset
+ * ([AndroidAuthKeyBackend.deleteKey]) removes it, together with every marker it authenticated.
  */
 internal fun registrationMacAlias(alias: String): String = "$alias.registration-mac"
 
@@ -78,13 +81,13 @@ private fun registrationMacKey(alias: String): SecretKey {
     existingRegistrationMacKey(alias)?.let { return it }
     val macAlias = registrationMacAlias(alias)
     val generator =
-        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, REGISTRATION_MAC_KEYSTORE_PROVIDER)
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, KEYSTORE_PROVIDER)
     generator.init(KeyGenParameterSpec.Builder(macAlias, KeyProperties.PURPOSE_SIGN).build())
     return generator.generateKey()
 }
 
 private fun existingRegistrationMacKey(alias: String): SecretKey? {
-    val store = KeyStore.getInstance(REGISTRATION_MAC_KEYSTORE_PROVIDER).apply { load(null) }
+    val store = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
     return store.getKey(registrationMacAlias(alias), null) as? SecretKey
 }
 
@@ -123,6 +126,35 @@ private fun registrationMacWith(
     val mac = Mac.getInstance(REGISTRATION_MAC_ALGORITHM)
     mac.init(key)
     return Base64Url.encode(mac.doFinal(keyBinding.toByteArray(Charsets.US_ASCII)))
+}
+
+/**
+ * Non-exportable Keystore alias of the AES key that encrypts [alias]'s add-a-device code secret
+ * (see [AuthKeyCodeSecret]). Needs no user authentication: showing the matching code must not
+ * prompt. Like [registrationMacAlias] it is stable across every AuthKey minted under the alias (the
+ * record's associated data binds it to one key), and only [AndroidAuthKeyBackend.deleteKey] removes it.
+ */
+internal fun codeSecretKeyAlias(alias: String): String = "$alias.code-secret"
+
+private fun codeSecretKey(alias: String): SecretKey {
+    existingCodeSecretKey(alias)?.let { return it }
+    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+    generator.init(
+        KeyGenParameterSpec.Builder(
+            codeSecretKeyAlias(alias),
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build(),
+    )
+    return generator.generateKey()
+}
+
+private fun existingCodeSecretKey(alias: String): SecretKey? {
+    val store = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+    return store.getKey(codeSecretKeyAlias(alias), null) as? SecretKey
 }
 
 /**
@@ -406,6 +438,7 @@ internal fun strongBiometricUnavailableError(status: Int): DaaSecureKeyError? =
         BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
         BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE,
         -> DaaSecureKeyError.SecureHardwareUnavailable
+        BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> DaaSecureKeyError.StrongBiometricNotEnrolled
         else -> DaaSecureKeyError.AuthenticationFailed
     }
 
@@ -452,6 +485,80 @@ internal fun isHardwareBackedSecurityLevel(securityLevel: Int): Boolean =
         securityLevel == KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE
 
 /**
+ * Whether [hardware] is an Android Emulator `Build.HARDWARE` value: `ranchu` (current images) or `goldfish`
+ * (legacy images). Compared against literals rather than held in a collection, so there is no shared state for
+ * other code in the process to modify.
+ */
+private fun isEmulatorHardware(hardware: String): Boolean = hardware == "ranchu" || hardware == "goldfish"
+
+/** Whether the host app was built debuggable (`ApplicationInfo.FLAG_DEBUGGABLE`). */
+private fun isAppDebuggable(context: Context): Boolean =
+    (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+/**
+ * Whether the development Keystore profile applies: a software-tier AuthKey is accepted only when **all three**
+ * conditions hold. Android Emulator images ship a software KeyMint, so no emulator can satisfy
+ * [isHardwareBackedSecurityLevel]. Without this profile, no Android developer can run the AuthKey flow on an
+ * emulator.
+ *
+ * - [appDebuggable]: the host app is built debuggable. Google Play rejects debuggable uploads, so a
+ *   store-distributed build cannot meet this condition.
+ * - [hardware] is an emulator (`ranchu` or `goldfish`). No physical device gets the profile, even in a debug
+ *   build.
+ * - [environment] is [DaaEnvironment.Sandbox]. An identity labelled `Production` never gets a software key,
+ *   in any build. The label only namespaces the key. The app sends its own requests, so the SDK does not
+ *   bind the label to the server those requests reach.
+ *
+ * The backend takes none of these as an input. At each check it reads the debuggable flag from the
+ * application [Context] and `Build.HARDWARE` from the platform, and the environment from the key's identity.
+ * That removes any switch a caller could set, but it is hygiene, not a boundary. All three conditions are
+ * reported in-process: the app chooses whether to build debuggable and supplies the environment label, the
+ * host supplies the [Context], in-process code can overwrite `Build.HARDWARE` by reflection, and a rooted
+ * device can spoof all three. DAA sees only a valid AuthKey signature: it does not attest keys, cannot see
+ * the environment label or these conditions, and cannot tell whether a biometric prompt was shown. The
+ * profile's real barrier is debuggable plus emulator: a store build and a physical device never get it.
+ *
+ * Per-signature strong-biometric verification is unchanged. The emulator's fingerprint HAL declares its
+ * sensor strong (Class 3), so a development `UserPresence` key still prompts for every signature. The iOS
+ * Simulator profile, by contrast, drops `.userPresence`. Every other check in `validateExisting` still
+ * applies.
+ */
+internal fun isDevelopmentKeystoreAllowed(
+    appDebuggable: Boolean,
+    hardware: String,
+    environment: DaaEnvironment,
+): Boolean =
+    appDebuggable &&
+        isEmulatorHardware(hardware) &&
+        environment == DaaEnvironment.Sandbox
+
+/**
+ * The security levels an AuthKey may report: those [isHardwareBackedSecurityLevel] accepts, plus
+ * [KeyProperties.SECURITY_LEVEL_SOFTWARE] when [developmentKeystore] is true. Only `SOFTWARE` is added.
+ * `UNKNOWN` and any level this code has never been taught about still fail closed, so the profile does not
+ * become a general bypass of the allowlist. This holds on API 31+ only. Below API 31 there is no level to
+ * read, only `isInsideSecureHardware`, and under the profile both values of that bit are accepted.
+ */
+internal fun isAcceptedSecurityLevel(
+    securityLevel: Int,
+    developmentKeystore: Boolean,
+): Boolean =
+    isHardwareBackedSecurityLevel(securityLevel) ||
+        (developmentKeystore && securityLevel == KeyProperties.SECURITY_LEVEL_SOFTWARE)
+
+/**
+ * The API 23-30 counterpart of [isAcceptedSecurityLevel]. Below API 31 `KeyInfo` reports only
+ * `isInsideSecureHardware`, which collapses StrongBox and TEE into one bit. Without the profile, the key must
+ * be inside secure hardware. Under [developmentKeystore] both values of the bit are accepted, so on these API
+ * levels the profile skips the hardware check entirely. Pulled out of `KeyInfo` for the same reason as
+ * [isHardwareBackedSecurityLevel]: no device lane runs API 23-30 today, so this is what a JVM test can cover.
+ */
+internal fun isAcceptedSecureHardwareBit(
+    insideSecureHardware: Boolean,
+    developmentKeystore: Boolean,
+): Boolean = developmentKeystore || insideSecureHardware
+
+/**
  * Requests StrongBox on the first attempt and, if the platform reports the secure element unavailable, runs
  * [generate] once more with StrongBox off. This retry is the only control flow StrongBox support adds, so
  * it is pulled out here — the same way [isAuthenticationPerUse] and [isHardwareBackedSecurityLevel] are — to be
@@ -487,24 +594,36 @@ private val OPERATION_LABELS: Map<String, String> =
     mapOf(
         DaaDeviceAuthorizationSigningInputValidator.TRANSFER to "transfer",
         DaaDeviceAuthorizationSigningInputValidator.WITHDRAWAL to "withdrawal",
+        DaaDeviceAuthorizationSigningInputValidator.CONTRACT_EXECUTION to "contract execution",
         DaaDeviceAuthorizationSigningInputValidator.CREATE_ACCOUNT to "account creation",
         DaaDeviceAuthorizationSigningInputValidator.REGISTER_DEVICE_KEY to "device registration",
         DaaDeviceAuthorizationSigningInputValidator.COMPLETE_SOCIAL_LOGIN to "sign-in",
         DaaDeviceAuthorizationSigningInputValidator.GET_DEVICE_CONTEXT to "device verification",
+        DaaDeviceAuthorizationSigningInputValidator.APPROVE_DEVICE to "device approval",
+        DaaDeviceAuthorizationSigningInputValidator.DENY_DEVICE to "device denial",
     )
 
 /**
  * The complete consent-prompt title for [operation]. The SDK sets all prompt text; a caller
- * supplies none, so nothing an integrator passes can mislead the user about what is being signed.
- * The operation is shown through [OPERATION_LABELS] as a human-readable label, never as the raw
- * wire discriminator. An operation absent from the table -- unreachable, since the signing input
- * is validated against the fixed set of operations before it reaches here -- falls back to a bare
- * "Authorizing" rather than ever surfacing the raw string. English only; any further language
- * would be bundled with the SDK and chosen from the device locale, never by the caller.
+ * supplies no title or label. For device approval, [matchingCode] is the six digits derived from
+ * the request body and its sealed secret before signing, shown as `NNN NNN`. The operation is
+ * shown through [OPERATION_LABELS] as a human-readable label, never as the raw wire discriminator.
+ * An operation absent from the table -- unreachable, since the signing input is validated against
+ * the fixed set of operations before it reaches here -- falls back to a bare "Authorizing" rather
+ * than ever surfacing the raw string. English only; any further language would be bundled with the
+ * SDK and chosen from the device locale, never by the caller.
  */
-internal fun operationAuthorizationPrompt(operation: String): String {
+internal fun operationAuthorizationPrompt(
+    operation: String,
+    matchingCode: String? = null,
+): String {
     val label = OPERATION_LABELS[operation]
-    return if (label != null) "Authorizing: $label" else "Authorizing"
+    val title = if (label != null) "Authorizing: $label" else "Authorizing"
+    return if (operation == DaaDeviceAuthorizationSigningInputValidator.APPROVE_DEVICE && matchingCode != null) {
+        "$title (${matchingCode.take(3)} ${matchingCode.drop(3)})"
+    } else {
+        title
+    }
 }
 
 /** Negative-button text of the consent prompt. SDK-set, like the title. */
@@ -517,9 +636,12 @@ internal const val PROMPT_NEGATIVE_BUTTON_TEXT = "Cancel"
  * a `PromptInfo` requires the real Android `BiometricPrompt` class (unavailable on a plain JVM
  * unit test) but not real biometric hardware.
  */
-internal fun biometricPromptInfo(operation: String): BiometricPrompt.PromptInfo =
+internal fun biometricPromptInfo(
+    operation: String,
+    matchingCode: String? = null,
+): BiometricPrompt.PromptInfo =
     BiometricPrompt.PromptInfo.Builder()
-        .setTitle(operationAuthorizationPrompt(operation))
+        .setTitle(operationAuthorizationPrompt(operation, matchingCode))
         .setNegativeButtonText(PROMPT_NEGATIVE_BUTTON_TEXT)
         .build()
 
@@ -532,6 +654,7 @@ internal class AndroidAuthKeyBackend(
     private val metadata = NoBackupMetadataStore(appContext, METADATA_FILE)
     private val legacyMetadata = NoBackupMetadataStore(appContext, LEGACY_METADATA_FILE)
     private val registration = NoBackupMetadataStore(appContext, REGISTRATION_FILE)
+    private val codeSecrets = NoBackupMetadataStore(appContext, CODE_SECRET_FILE, discardMalformed = true)
 
     override suspend fun resolveOrCreate(
         identity: DaaAuthKeyIdentity,
@@ -547,6 +670,7 @@ internal class AndroidAuthKeyBackend(
                 }
                 requireClearedForReplacement(metadata.edit().remove(identity.alias).commit())
                 requireClearedForReplacement(registration.edit().remove(identity.alias).commit())
+                requireClearedForReplacement(codeSecrets.edit().remove(identity.alias).commit())
                 if (legacyMetadata.contains(identity.alias)) {
                     requireClearedForReplacement(legacyMetadata.edit().remove(identity.alias).commit())
                 }
@@ -604,7 +728,7 @@ internal class AndroidAuthKeyBackend(
                     val createdInfo =
                         KeyFactory.getInstance(created.algorithm, ANDROID_KEYSTORE)
                             .getKeySpec(created, KeyInfo::class.java)
-                    requireHardwareBacked(createdInfo)
+                    requireHardwareBacked(createdInfo, identity)
                 } catch (error: DaaSecureKeyException) {
                     store.deleteEntry(identity.alias)
                     throw error
@@ -728,6 +852,92 @@ internal class AndroidAuthKeyBackend(
             }
         }
 
+    override suspend fun deleteKey(identity: DaaAuthKeyIdentity): Unit =
+        withContext(dispatcher) {
+            try {
+                // The key goes first: once it is gone nothing can sign or be read as registered for this
+                // identity, whichever later step fails -- every read starts from the alias, and the next
+                // resolveOrCreate clears leftover metadata before it mints. Each step is a no-op when its
+                // state is already absent, so a failed call is completed by calling again. Every failure
+                // is reported as KeyAccessFailed -- "retry" -- never as KeyMetadataUnavailable, which
+                // elsewhere means a key is unusable and needs server-authorized re-registration.
+                val store = keyStore()
+                if (store.containsAlias(identity.alias)) store.deleteEntry(identity.alias)
+                if (!registration.edit().remove(identity.alias).commit() ||
+                    !codeSecrets.edit().remove(identity.alias).commit() ||
+                    !metadata.edit().remove(identity.alias).commit() ||
+                    !legacyMetadata.edit().remove(identity.alias).commit()
+                ) {
+                    throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed)
+                }
+                // The marker's authenticator and the code secret's key go last, after every record they
+                // protected.
+                val macAlias = registrationMacAlias(identity.alias)
+                if (store.containsAlias(macAlias)) store.deleteEntry(macAlias)
+                val secretKeyAlias = codeSecretKeyAlias(identity.alias)
+                if (store.containsAlias(secretKeyAlias)) store.deleteEntry(secretKeyAlias)
+            } catch (error: DaaSecureKeyException) {
+                throw error
+            } catch (error: Exception) {
+                throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed, error)
+            }
+        }
+
+    override suspend fun codeSecret(
+        identity: DaaAuthKeyIdentity,
+        expectedPublicKeySpki: ByteArray,
+    ): ByteArray =
+        withContext(dispatcher) {
+            try {
+                val store = keyStore()
+                if (!store.containsAlias(identity.alias)) {
+                    throw DaaSecureKeyException(DaaSecureKeyError.KeyNotFound)
+                }
+                val thumbprint = expectedKeyThumbprint(store, identity, expectedPublicKeySpki)
+                AuthKeyCodeSecret.readOrCreate(
+                    codeSecrets.all[identity.alias],
+                    identity.alias,
+                    thumbprint,
+                    codeSecretKey(identity.alias),
+                ) { record ->
+                    if (!codeSecrets.edit().putString(identity.alias, record).commit()) {
+                        throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed)
+                    }
+                }
+            } catch (error: DaaSecureKeyException) {
+                throw error
+            } catch (error: ProviderException) {
+                throw DaaSecureKeyException(DaaSecureKeyError.SecureHardwareUnavailable, error)
+            } catch (error: Exception) {
+                throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed, error)
+            }
+        }
+
+    override suspend fun deleteCodeSecret(
+        identity: DaaAuthKeyIdentity,
+        secret: ByteArray,
+    ): Unit =
+        withContext(dispatcher) {
+            try {
+                val stored = codeSecrets.all[identity.alias] ?: return@withContext
+                // No key or no AES key means nothing this record could match: the next key's creation
+                // clears it, and deleteKey removes it.
+                val spki = keyStore().getCertificate(identity.alias)?.publicKey?.encoded ?: return@withContext
+                val key = existingCodeSecretKey(identity.alias) ?: return@withContext
+                val thumbprint = P256PublicKeyEncoding.jwkThumbprint(spki)
+                if (!AuthKeyCodeSecret.matches(stored, identity.alias, thumbprint, key, secret)) return@withContext
+                if (!codeSecrets.edit().remove(identity.alias).commit()) {
+                    throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed)
+                }
+            } catch (error: DaaSecureKeyException) {
+                throw error
+            } catch (error: ProviderException) {
+                throw DaaSecureKeyException(DaaSecureKeyError.SecureHardwareUnavailable, error)
+            } catch (error: Exception) {
+                throw DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed, error)
+            }
+        }
+
     override suspend fun publicKeySpki(identity: DaaAuthKeyIdentity): ByteArray =
         withContext(dispatcher) {
             try {
@@ -771,8 +981,15 @@ internal class AndroidAuthKeyBackend(
         message: ByteArray,
         activity: FragmentActivity,
         operation: String,
+        promptMatchingCode: String?,
         expectedPublicKeySpki: ByteArray,
     ): ByteArray {
+        // The code is what the user checks on an approval prompt, so never show that prompt
+        // without one. Public paths can't reach this (the signing input refuses approve_device
+        // without a code), but a new caller of this backend must fail closed, not open.
+        if (operation == DaaDeviceAuthorizationSigningInputValidator.APPROVE_DEVICE && promptMatchingCode == null) {
+            throw DaaSecureKeyException(DaaSecureKeyError.InvalidSigningInput)
+        }
         val signature =
             withContext(dispatcher) {
                 val key = expectedPrivateKey(identity, expectedPublicKeySpki)
@@ -793,7 +1010,7 @@ internal class AndroidAuthKeyBackend(
         }
         requireStrongBiometric(activity)
         return withContext(mainDispatcher) {
-            authenticateAndSign(signature, message.copyOf(), activity, operation)
+            authenticateAndSign(signature, message.copyOf(), activity, operation, promptMatchingCode)
         }
     }
 
@@ -802,6 +1019,7 @@ internal class AndroidAuthKeyBackend(
         message: ByteArray,
         activity: FragmentActivity,
         operation: String,
+        promptMatchingCode: String?,
     ): ByteArray {
         val sessionFactory =
             BiometricAuthenticationSessionFactory { sessionActivity, onError, onSuccess ->
@@ -826,7 +1044,7 @@ internal class AndroidAuthKeyBackend(
                     // let a passive biometric (e.g. face unlock) complete signing the instant the
                     // user glances at the screen, with no deliberate action -- weaker than the
                     // deliberate-action guarantee an Owner AuthKey signature is supposed to carry.
-                    biometricPromptInfo(operation)
+                    biometricPromptInfo(operation, promptMatchingCode)
                 object : BiometricAuthenticationSession {
                     override fun authenticate(signature: Signature) {
                         biometric.authenticate(info, BiometricPrompt.CryptoObject(signature))
@@ -881,7 +1099,7 @@ internal class AndroidAuthKeyBackend(
             // device that later lost its secure hardware (or a key restored onto different hardware than
             // it was created on) must fail the same way a brand-new software fallback does, not be waved
             // through because it once passed this check.
-            requireHardwareBacked(info)
+            requireHardwareBacked(info, identity)
         } catch (error: DaaSecureKeyException) {
             throw error
         } catch (error: Exception) {
@@ -900,11 +1118,25 @@ internal class AndroidAuthKeyBackend(
      * deprecated `isInsideSecureHardware` is the only signal available there. It collapses StrongBox and
      * TEE into a single bit, which is coarser, but it is still exactly the true/false distinction the
      * hardware-backed requirement asks for.
+     *
+     * Under the development Keystore profile ([isDevelopmentKeystoreAllowed]) a software-tier key also
+     * passes. The profile is checked for [identity] on every call, at creation and on every load. So a
+     * software key made in a debuggable emulator build is refused again as soon as any of the three
+     * conditions stops holding, for example once a non-debuggable build is installed over it.
      */
-    private fun requireHardwareBacked(info: KeyInfo) {
+    private fun requireHardwareBacked(
+        info: KeyInfo,
+        identity: DaaAuthKeyIdentity,
+    ) {
+        val developmentKeystore =
+            isDevelopmentKeystoreAllowed(
+                appDebuggable = isAppDebuggable(appContext),
+                hardware = Build.HARDWARE,
+                environment = identity.environment,
+            )
         val hardwareBacked =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                isHardwareBackedSecurityLevel(info.securityLevel)
+                isAcceptedSecurityLevel(info.securityLevel, developmentKeystore)
             } else {
                 // Deprecated in API 31, but there is nothing to migrate to on this branch: minSdk is 23,
                 // and `securityLevel` does not exist below 31. Reading it here would be a NoSuchMethodError
@@ -912,7 +1144,7 @@ internal class AndroidAuthKeyBackend(
                 // is the only option that keeps the check running on API 23-30 — dropping it would fail
                 // open on exactly the older devices least likely to have secure hardware.
                 @Suppress("DEPRECATION")
-                info.isInsideSecureHardware
+                isAcceptedSecureHardwareBit(info.isInsideSecureHardware, developmentKeystore)
             }
         if (!hardwareBacked) throw DaaSecureKeyException(DaaSecureKeyError.SecureHardwareUnavailable)
     }
@@ -980,7 +1212,7 @@ internal class AndroidAuthKeyBackend(
     /**
      * The private key under [identity]'s alias, provided its certificate is still exactly
      * [expected]. The private key and the certificate come from one `getEntry` read, so the key
-     * compared is the key that signs: a key replaced under the alias after the caller authorized
+     * compared is the key that signs: a key forgotten and re-created after the caller authorized
      * signing fails with [DaaSecureKeyError.ResolutionRequired], the same error
      * [recordRegistration] uses for a replaced key, and is never initialized for signing.
      */
@@ -1027,6 +1259,7 @@ internal class AndroidAuthKeyBackend(
         const val METADATA_FILE = "com.circle.daa.authkey.protection.v2"
         const val LEGACY_METADATA_FILE = "com.circle.daa.authkey.protection.v1"
         const val REGISTRATION_FILE = "com.circle.daa.authkey.registration.v1"
+        const val CODE_SECRET_FILE = "com.circle.daa.authkey.code-secret.v1"
         val executorService = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "daa-authkey") }
         val dispatcher: CoroutineDispatcher = executorService.asCoroutineDispatcher()
     }

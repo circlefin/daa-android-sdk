@@ -35,5 +35,5 @@ public object DaaSdk {
      * (`DaaSdkTest.VERSION matches the gradle coordinate`) fails the build if
      * they drift.
      */
-    public const val VERSION: String = "0.6.0" // x-release-please-version
+    public const val VERSION: String = "0.8.0" // x-release-please-version
 }

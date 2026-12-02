@@ -107,6 +107,14 @@ public enum class DaaSecureKeyError {
     AuthenticationFailed,
     UserCancelled,
     DeviceCredentialNotSet,
+
+    /**
+     * The device has biometric hardware but no strong biometric (Class 3 fingerprint or face) is
+     * enrolled, so creating a `UserPresence` key is refused until the user enrolls one in system
+     * settings, unlike [SecureHardwareUnavailable]. An existing key whose biometrics were all
+     * removed fails with [KeyInvalidated] instead; enrolling again does not recover it.
+     */
+    StrongBiometricNotEnrolled,
     SigningAlgorithmUnavailable,
     SigningFailed,
     SigningInputExpired,
@@ -117,6 +125,15 @@ public enum class DaaSecureKeyError {
      * signing key's own. Thrown before any Keystore signing call.
      */
     AuthKeyThumbprintMismatch,
+
+    /**
+     * The code the user typed for an `approve_device` signing input is not the matching code its
+     * approval body and code secret produce, so the user may be approving a device other than
+     * the one in front of them. Thrown by
+     * [DaaDeviceAuthorizationSigningInput.forDeviceApproval] before any biometric prompt or
+     * Keystore signing call. Matches the iOS SDK's `matchingCodeMismatch`.
+     */
+    MatchingCodeMismatch,
 }
 
 public class DaaSecureKeyException internal constructor(

@@ -808,6 +808,194 @@ class DaaSecureKeyTest {
         }
 
     @Test
+    fun `codeSecret requires an explicit resolution`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+
+            val error = assertThrows(DaaSecureKeyException::class.java) { runBlocking { key.codeSecret() } }
+
+            assertEquals(DaaSecureKeyError.ResolutionRequired, error.error)
+            assertEquals(0, backend.codeSecretWrites)
+        }
+
+    @Test
+    fun `codeSecret returns the same bytes from a new instance after a restart`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val identity = identity(DaaEnvironment.Sandbox)
+            val first = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+            first.resolveOrCreate()
+            val secret = first.codeSecret()
+
+            // The app restarts while the request waits: a new instance resolves the same pending key.
+            val restarted = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+            assertEquals(DaaAuthKeyResolution.Created, restarted.resolveOrCreate())
+
+            assertEquals(32, secret.size)
+            assertArrayEquals(secret, restarted.codeSecret())
+            assertArrayEquals(secret, first.codeSecret())
+            assertEquals(1, backend.codeSecretWrites)
+        }
+
+    @Test
+    fun `deleteCodeSecret deletes only the secret it is given, without a resolution`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val identity = identity(DaaEnvironment.Sandbox)
+            val key = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+            key.resolveOrCreate()
+            val secret = key.codeSecret()
+            val older = secret.copyOf().also { it[0] = (it[0] + 1).toByte() }
+            val unresolved = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+
+            // A late answer to an older registration leaves the current secret.
+            unresolved.deleteCodeSecret(older)
+            assertArrayEquals(secret, key.codeSecret())
+
+            unresolved.deleteCodeSecret(secret)
+            val next = key.codeSecret()
+            assertFalse(secret.contentEquals(next))
+            assertEquals(2, backend.codeSecretWrites)
+        }
+
+    @Test
+    fun `deleteCodeSecret does not let the caller change the secret it passed in`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            key.resolveOrCreate()
+            val secret = key.codeSecret()
+            secret.fill(0)
+
+            key.deleteCodeSecret(secret)
+
+            assertFalse(key.codeSecret().contentEquals(secret))
+            assertEquals(1, backend.codeSecretWrites)
+        }
+
+    @Test
+    fun `forgetLocalKey deletes the code secret and a new key gets a new one`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            key.resolveOrCreate()
+            val secret = key.codeSecret()
+
+            key.forgetLocalKey()
+
+            assertNull(backend.codeSecret)
+            val error = assertThrows(DaaSecureKeyException::class.java) { runBlocking { key.codeSecret() } }
+            assertEquals(DaaSecureKeyError.ResolutionRequired, error.error)
+            key.resolveOrCreate()
+            assertFalse(secret.contentEquals(key.codeSecret()))
+        }
+
+    @Test
+    fun `codeSecret refuses a key replaced after this instance resolved it`() =
+        runBlocking {
+            val backend = FakeBackend(keyPresent = false)
+            val identity = identity(DaaEnvironment.Sandbox)
+            val stale = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+            stale.resolveOrCreate()
+            val secret = stale.codeSecret()
+            val other = DaaSecureKey(identity, AuthKeyProtectionMode.UserPresence, backend)
+            other.forgetLocalKey()
+            other.resolveOrCreate()
+
+            val error = assertThrows(DaaSecureKeyException::class.java) { runBlocking { stale.codeSecret() } }
+
+            assertEquals(DaaSecureKeyError.ResolutionRequired, error.error)
+            assertFalse(secret.contentEquals(other.codeSecret()))
+        }
+
+    @Test
+    fun `forgetLocalKey is idempotent and a later resolution mints a fresh key`() =
+        runBlocking {
+            val backend = FakeBackend(spki = Base64Url.decode(AuthKeyWireFixture.load().p256PublicKey.spkiBase64Url)!!)
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            val activity = mock(FragmentActivity::class.java)
+            key.resolveOrCreate()
+            key.acknowledgeRegistration(AUTH_KEY_ID, OWNER_BINDING_ID)
+            val forgottenSpki = key.publicKeySpkiBase64Url()
+
+            key.forgetLocalKey()
+            key.forgetLocalKey()
+
+            assertEquals(2, backend.deleteCount)
+            assertNull(key.resolveExisting())
+            val exportError = assertThrows(DaaSecureKeyException::class.java) { runBlocking { key.thumbprint() } }
+            assertEquals(DaaSecureKeyError.ResolutionRequired, exportError.error)
+            // Nothing cached from the forgotten key may authorize signing.
+            val signError =
+                assertThrows(DaaSecureKeyException::class.java) {
+                    runBlocking {
+                        key.signDeviceAuthorization(DaaDeviceAuthorizationSigningInput(validInput()), activity)
+                    }
+                }
+            assertEquals(DaaSecureKeyError.ResolutionRequired, signError.error)
+            assertEquals(0, backend.signCount)
+
+            assertEquals(DaaAuthKeyResolution.Created, key.resolveOrCreate())
+            assertEquals(1, backend.mintCount)
+            assertNotEquals(forgottenSpki, key.publicKeySpkiBase64Url())
+        }
+
+    @Test
+    fun `forgetLocalKey on one instance locks every other instance out of the deleted key`() =
+        runBlocking {
+            val original = Base64Url.decode(AuthKeyWireFixture.load().p256PublicKey.spkiBase64Url)!!
+            val backend = FakeBackend(spki = original)
+            val forgetting = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            val other = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            other.resolveOrCreate()
+            other.acknowledgeRegistration(AUTH_KEY_ID, OWNER_BINDING_ID)
+            // The other instance holds a cached, acknowledged resolution of the key.
+            assertEquals(P256PublicKeyEncoding.jwkThumbprint(original), other.thumbprint())
+
+            forgetting.forgetLocalKey()
+
+            listOf<suspend () -> Unit>({ other.thumbprint() }, { other.publicKeySpkiBase64Url() }).forEach { export ->
+                val error = assertThrows(DaaSecureKeyException::class.java) { runBlocking { export() } }
+                assertEquals(DaaSecureKeyError.ResolutionRequired, error.error)
+            }
+            // The cache no longer matches, so signing re-reads durable state. The key this instance resolved
+            // explicitly is gone, which is reported as KeyNotFound -- the documented outcome for a key wiped
+            // after resolution -- and nothing is signed.
+            val signError =
+                assertThrows(DaaSecureKeyException::class.java) {
+                    runBlocking {
+                        other.signDeviceAuthorization(
+                            DaaDeviceAuthorizationSigningInput(validInput()),
+                            mock(FragmentActivity::class.java),
+                        )
+                    }
+                }
+            assertEquals(DaaSecureKeyError.KeyNotFound, signError.error)
+            assertEquals(0, backend.signCount)
+            assertTrue(backend.signedWith.isEmpty())
+            assertNull(other.resolveExisting())
+        }
+
+    @Test
+    fun `forgetLocalKey clears in-memory resolution even when deletion fails`() =
+        runBlocking {
+            val failure = DaaSecureKeyException(DaaSecureKeyError.KeyAccessFailed)
+            val backend =
+                object : AuthKeyBackend by FakeBackend() {
+                    override suspend fun deleteKey(identity: DaaAuthKeyIdentity) = throw failure
+                }
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            key.resolveOrCreate()
+
+            val thrown = assertThrows(DaaSecureKeyException::class.java) { runBlocking { key.forgetLocalKey() } }
+
+            assertSame(failure, thrown)
+            val error = assertThrows(DaaSecureKeyException::class.java) { runBlocking { key.thumbprint() } }
+            assertEquals(DaaSecureKeyError.ResolutionRequired, error.error)
+        }
+
+    @Test
     fun `rejects registration identifiers that are not UUIDs before touching storage`() =
         runBlocking {
             val backend = FakeBackend()
@@ -1056,11 +1244,11 @@ class DaaSecureKeyTest {
         val iat = Instant.now().epochSecond - 60
         val payload =
             "{\"aud\":\"circle-digital-asset-accounts\",\"body_sha256\":\"$digest\"," +
-                "\"canonical_path\":\"/v1/accounts/auth/deviceKeyRegistration\"," +
+                "\"canonical_path\":\"/v1/accounts/auth/keys\"," +
                 "\"discriminator\":\"register_device_key\",\"exp\":${iat + 300},\"iat\":$iat," +
                 "\"idempotency_key\":\"01234567-89ab-cdef-0123-456789abcdef\"," +
                 "\"jti\":\"01234567-89ab-cdef-0123-456789abcdef\",\"method\":\"POST\"," +
-                "\"schema_version\":1}"
+                "\"schema_version\":3}"
         return "${Base64Url.encode(header.toByteArray())}.${Base64Url.encode(payload.toByteArray())}".toByteArray()
     }
 
@@ -1068,9 +1256,10 @@ class DaaSecureKeyTest {
     private fun operationInput(
         discriminator: String,
         path: String,
+        bodySha256: String = Base64Url.encode(ByteArray(32)),
     ): ByteArray {
         val header = """{"alg":"ES256","kid":"$serverAuthKeyId","typ":"aw-device-authorization+jws"}"""
-        val digest = Base64Url.encode(ByteArray(32))
+        val digest = bodySha256
         val iat = Instant.now().epochSecond - 60
         val payload =
             "{\"aud\":\"circle-digital-asset-accounts\",\"body_sha256\":\"$digest\"," +
@@ -1086,7 +1275,43 @@ class DaaSecureKeyTest {
 
     private fun withdrawalInput(): ByteArray = operationInput("withdrawal", "/v1/accounts/withdrawals")
 
+    private fun contractExecutionInput(): ByteArray =
+        operationInput("contract_execution", "/v1/accounts/contractExecutions")
+
     private fun createAccountInput(): ByteArray = operationInput("create_account", "/v1/accounts")
+
+    private fun denyDeviceInput(): ByteArray = operationInput("deny_device", "/v1/accounts/auth/deviceApprovals/deny")
+
+    /**
+     * An `approve_device` input built from the iOS known-answer vector (thumbprint 0x01 x 32,
+     * codeNonce 0x02 x 32, codeSecret 0x03 x 32, code `032286`); see
+     * `DaaDeviceAuthorizationSigningInputTest` for the vector itself.
+     */
+    private fun deviceApprovalInput(): DaaDeviceAuthorizationSigningInput {
+        val secret = ByteArray(32) { 0x03 }
+        val thumbprint = ByteArray(32) { 0x01 }
+        val seal =
+            MessageDigest.getInstance("SHA-256").run {
+                update("daa-device-code-seal-v1".toByteArray())
+                update(thumbprint)
+                digest(secret)
+            }
+        val bodyJson =
+            "{\"requestId\":\"6f1e2d3c-4b5a-4968-8778-695a4b3c2d1e\"," +
+                "\"targetAuthKeyId\":\"3c8e0000-0000-4000-8000-000000000000\"," +
+                "\"publicKeyThumbprint\":\"${Base64Url.encode(thumbprint)}\"," +
+                "\"codeSeal\":\"${Base64Url.encode(seal)}\"," +
+                "\"codeNonce\":\"${Base64Url.encode(ByteArray(32) { 0x02 })}\"," +
+                "\"idempotencyKey\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+        val body = bodyJson.toByteArray()
+        val bytes =
+            operationInput(
+                "approve_device",
+                "/v1/accounts/auth/deviceApprovals",
+                bodySha256 = Base64Url.encode(MessageDigest.getInstance("SHA-256").digest(body)),
+            )
+        return DaaDeviceAuthorizationSigningInput.forDeviceApproval(bytes, body, secret, "032286")
+    }
 
     private fun completeSocialLoginInput(): ByteArray =
         operationInput("complete_social_login", "/v1/accounts/auth/sessions")
@@ -1108,11 +1333,11 @@ class DaaSecureKeyTest {
         val iat = Instant.now().epochSecond - 60
         val payload =
             "{\"aud\":\"circle-digital-asset-accounts\"," +
-                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/deviceKeyRegistration\"," +
-                "\"discriminator\":\"device_key_registration.v1\"," +
+                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/keys\"," +
+                "\"discriminator\":\"register_device_key\"," +
                 "\"exp\":${iat + 300},\"iat\":$iat,\"idempotency_key\":\"01234567-89ab-cdef-0123-456789abcdef\"," +
                 "\"jti\":\"fedcba98-7654-3210-fedc-ba9876543210\",\"method\":\"POST\"," +
-                "\"schema_version\":1}"
+                "\"schema_version\":3}"
         return "${Base64Url.encode(header.toByteArray())}.${Base64Url.encode(payload.toByteArray())}".toByteArray()
     }
 
@@ -1137,12 +1362,12 @@ class DaaSecureKeyTest {
         val iat = Instant.now().epochSecond - 60
         val payload =
             "{\"aud\":\"circle-digital-asset-accounts\",\"auth_key_thumbprint\":\"$digest\"," +
-                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/deviceKeyRegistration\"," +
-                "\"code_verifier_sha256\":\"$digest\",\"discriminator\":\"device_key_registration.v1\"," +
+                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/keys\"," +
+                "\"code_verifier_sha256\":\"$digest\",\"discriminator\":\"register_device_key\"," +
                 "\"exp\":${iat + 300},\"iat\":$iat,\"idempotency_key\":\"01234567-89ab-cdef-0123-456789abcdef\"," +
                 "\"jti\":\"fedcba98-7654-3210-fedc-ba9876543210\",\"method\":\"POST\"," +
                 "\"profile_id\":\"profile-1\"," +
-                "\"registration_handle_sha256\":\"$digest\",\"schema_version\":1}"
+                "\"registration_handle_sha256\":\"$digest\",\"schema_version\":3}"
         return "${Base64Url.encode(header.toByteArray())}.${Base64Url.encode(payload.toByteArray())}".toByteArray()
     }
 
@@ -1506,16 +1731,68 @@ class DaaSecureKeyTest {
             key.resolveOrCreate()
             key.acknowledgeRegistration()
 
-            for (input in listOf(transferInput(), withdrawalInput(), createAccountInput())) {
+            val exactByteInputs =
+                listOf(
+                    transferInput(),
+                    withdrawalInput(),
+                    contractExecutionInput(),
+                    createAccountInput(),
+                    denyDeviceInput(),
+                )
+            val inputs = exactByteInputs.map { DaaDeviceAuthorizationSigningInput(it) } + deviceApprovalInput()
+            for (input in inputs) {
                 val error =
                     assertThrows(DaaSecureKeyException::class.java) {
-                        runBlocking {
-                            key.signDeviceAuthorization(DaaDeviceAuthorizationSigningInput(input), activity)
-                        }
+                        runBlocking { key.signDeviceAuthorization(input, activity) }
                     }
-                assertEquals(DaaSecureKeyError.ProtectionUnavailable, error.error)
+                assertEquals(DaaSecureKeyError.ProtectionUnavailable, error.error, input.operation)
             }
             assertEquals(0, backend.signCount)
+        }
+
+    @Test
+    fun `passes the verified matching code to the backend only for device approval`() =
+        runBlocking {
+            val backend = FakeBackend()
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            val activity = mock(FragmentActivity::class.java)
+            key.resolveOrCreate()
+            key.acknowledgeRegistration()
+
+            key.signDeviceAuthorization(deviceApprovalInput(), activity)
+            assertEquals("approve_device", backend.signedOperation)
+            assertEquals("032286", backend.signedPromptMatchingCode)
+
+            key.signDeviceAuthorization(DaaDeviceAuthorizationSigningInput(denyDeviceInput()), activity)
+            assertEquals("deny_device", backend.signedOperation)
+            assertNull(backend.signedPromptMatchingCode)
+        }
+
+    @Test
+    fun `refuses contract execution for a key pending registration`() =
+        runBlocking {
+            val backend = FakeBackend()
+            val key = DaaSecureKey(identity(DaaEnvironment.Sandbox), AuthKeyProtectionMode.UserPresence, backend)
+            val activity = mock(FragmentActivity::class.java)
+            assertEquals(DaaAuthKeyResolution.Created, key.resolveOrCreate())
+
+            val error =
+                assertThrows(DaaSecureKeyException::class.java) {
+                    runBlocking {
+                        key.signDeviceAuthorization(
+                            DaaDeviceAuthorizationSigningInput(contractExecutionInput()),
+                            activity,
+                        )
+                    }
+                }
+            assertEquals(DaaSecureKeyError.AuthKeyRegistrationRequired, error.error)
+            assertEquals(0, backend.signCount)
+
+            key.acknowledgeRegistration()
+            val result =
+                key.signDeviceAuthorization(DaaDeviceAuthorizationSigningInput(contractExecutionInput()), activity)
+            assertEquals(64, result.size)
+            assertEquals(1, backend.signCount)
         }
 
     @Test
@@ -1543,11 +1820,11 @@ class DaaSecureKeyTest {
             key.resolveOrCreate()
             key.acknowledgeRegistration()
 
-            for (input in listOf(transferInput(), withdrawalInput(), createAccountInput())) {
+            for (input in listOf(transferInput(), withdrawalInput(), contractExecutionInput(), createAccountInput())) {
                 val result = key.signDeviceAuthorization(DaaDeviceAuthorizationSigningInput(input), activity)
                 assertEquals(64, result.size)
             }
-            assertEquals(3, backend.signCount)
+            assertEquals(4, backend.signCount)
         }
 
     @Test
@@ -1589,6 +1866,7 @@ private class FakeBackend(
     var mintCount = 0
     var recordCount = 0
     var registeredAuthKeyCount = 0
+    var deleteCount = 0
     var replaceCount = 0
 
     /**
@@ -1598,6 +1876,10 @@ private class FakeBackend(
      */
     var replaceOnNextResolve = false
     var record: AuthKeyRegistrationRecord? = null
+
+    /** The stored code secret and the SPKI of the key it is bound to, as the real backend binds it. */
+    var codeSecret: Pair<ByteArray, ByteArray>? = null
+    var codeSecretWrites = 0
     val signedWith = mutableListOf<ByteArray>()
 
     var acknowledgeCount = 0
@@ -1609,6 +1891,7 @@ private class FakeBackend(
     var maxConcurrentSigns = 0
     var signedMessage: ByteArray? = null
     var signedOperation: String? = null
+    var signedPromptMatchingCode: String? = null
     private var activeSigns = 0
 
     override suspend fun resolveOrCreate(
@@ -1628,6 +1911,7 @@ private class FakeBackend(
         if (!keyPresent) {
             keyPresent = true
             mintCount++
+            codeSecret = null
             spki =
                 KeyPairGenerator.getInstance("EC").run {
                     initialize(ECGenParameterSpec("secp256r1"))
@@ -1646,6 +1930,8 @@ private class FakeBackend(
 
     override suspend fun publicKeySpki(identity: DaaAuthKeyIdentity): ByteArray {
         publicKeySpkiCount++
+        // Mirrors AndroidAuthKeyBackend: a deleted key has no certificate to read.
+        if (!keyPresent) throw DaaSecureKeyException(DaaSecureKeyError.KeyNotFound)
         val observed = spki.copyOf()
         pauseNextPublicKeySpki?.let { (reached, release) ->
             pauseNextPublicKeySpki = null
@@ -1714,12 +2000,42 @@ private class FakeBackend(
         return registered
     }
 
+    override suspend fun deleteKey(identity: DaaAuthKeyIdentity) {
+        deleteCount++
+        keyPresent = false
+        record = null
+        codeSecret = null
+        resolution = DaaAuthKeyResolution.Created
+    }
+
+    override suspend fun codeSecret(
+        identity: DaaAuthKeyIdentity,
+        expectedPublicKeySpki: ByteArray,
+    ): ByteArray {
+        if (!keyPresent) throw DaaSecureKeyException(DaaSecureKeyError.KeyNotFound)
+        requireExpectedKey(expectedPublicKeySpki)
+        codeSecret?.let { (boundTo, secret) -> if (boundTo.contentEquals(spki)) return secret.copyOf() }
+        codeSecretWrites++
+        val secret = DaaSecureRandom.bytes(32)
+        codeSecret = spki.copyOf() to secret.copyOf()
+        return secret
+    }
+
+    override suspend fun deleteCodeSecret(
+        identity: DaaAuthKeyIdentity,
+        secret: ByteArray,
+    ) {
+        val (boundTo, stored) = codeSecret ?: return
+        if (keyPresent && boundTo.contentEquals(spki) && stored.contentEquals(secret)) codeSecret = null
+    }
+
     override suspend fun signDer(
         identity: DaaAuthKeyIdentity,
         protection: AuthKeyProtectionMode,
         message: ByteArray,
         activity: FragmentActivity,
         operation: String,
+        promptMatchingCode: String?,
         expectedPublicKeySpki: ByteArray,
     ): ByteArray {
         // Mirrors AndroidAuthKeyBackend: the key that would sign must be exactly the key the caller
@@ -1740,6 +2056,7 @@ private class FakeBackend(
             requireValidSigningInputAtSignatureTime(message, Instant.now().epochSecond)
             signedMessage = message.copyOf()
             signedOperation = operation
+            signedPromptMatchingCode = promptMatchingCode
             if (mutateSigningBytes) message.fill(0)
             return signature.copyOf()
         } finally {

@@ -50,10 +50,10 @@ public class DaaSecureKey internal constructor(
 
     /**
      * Guards every read-decide-write of this identity's durable state: resolution, the
-     * acknowledgement check and write, and restoration. Shared by every instance in the
+     * acknowledgement check and write, restoration, and deletion. Shared by every instance in the
      * process for the same Keystore alias, not owned by this instance, so a check made under it
      * (that the key this instance resolved is still the key under the alias) still holds when the
-     * write that depends on it runs, even if another instance would replace the key.
+     * write that depends on it runs, even if another instance would forget or re-create the key.
      * The backend additionally checks the expected key material before writing, detecting a
      * replacement visible at that check. This is not an interprocess transaction.
      * (`ConcurrentMap.getOrPut` is atomic through `putIfAbsent`,
@@ -64,9 +64,9 @@ public class DaaSecureKey internal constructor(
 
     /**
      * Last observed durable state. Only an `Existing` observation is authoritative,
-     * because nothing can undo an acknowledgement: both the acknowledgement check and
-     * [resolveLocked] act on it. A cached `Created` is never trusted in place of a fresh
-     * read.
+     * because nothing but [forgetLocalKey] can undo an acknowledgement, and it clears this
+     * cache itself: both the acknowledgement check and [resolveLocked] act on it. A cached
+     * `Created` is never trusted in place of a fresh read.
      *
      * Bound to no key identity by itself -- see [resolvedKeyMaterial].
      */
@@ -87,7 +87,7 @@ public class DaaSecureKey internal constructor(
 
     /**
      * Set once [resolveOrCreate], or a [resolveExisting] that found a registration, has
-     * succeeded on this instance, and never cleared. Kept apart from
+     * succeeded on this instance; cleared only by [forgetLocalKey]. Kept apart from
      * [resolution] so reading durable state can populate the cache without standing in
      * for the caller's own explicit resolution.
      */
@@ -185,6 +185,83 @@ public class DaaSecureKey internal constructor(
     }
 
     /**
+     * Delete this installation's key from the Android Keystore, together with all of the
+     * SDK's local metadata for it, including its [codeSecret]. Succeeds when there is nothing to
+     * delete. Afterwards this instance is unresolved: [resolveOrCreate] mints a new key that must
+     * be registered again.
+     *
+     * This is local only. It does not revoke the key with Circle, which still holds the
+     * registration until it is revoked there. Call it when this key must not be used again: on an
+     * explicit user action, such as signing out of this device, or after Circle reports the key as
+     * denied or revoked. It is not a recovery step for a local error.
+     *
+     * A failure part-way throws [DaaSecureKeyException] with [DaaSecureKeyError.KeyAccessFailed]
+     * (the Keystore or the SDK's local storage could not be updated). It is never
+     * [DaaSecureKeyError.KeyMetadataUnavailable], and it never needs re-registration: call
+     * [forgetLocalKey] again to finish. Whatever was already deleted cannot be used in the
+     * meantime, but a failure before the Keystore key itself is deleted leaves that key
+     * registered and usable, so treat it as forgotten only once a call returns normally.
+     */
+    public suspend fun forgetLocalKey() {
+        resolutionLock.withLock {
+            try {
+                backend.deleteKey(identity)
+            } finally {
+                // Cleared even when a step fails: the durable state is then partly gone, and
+                // nothing cached about it may stand in for a fresh resolution.
+                resolution = null
+                resolvedKeyMaterial = null
+                explicitlyResolved = false
+            }
+        }
+    }
+
+    /**
+     * The add-a-device code secret for the explicitly resolved key: 32 random bytes, created on
+     * the first call and returned unchanged by every later call, from any instance and across app
+     * restarts, until [deleteCodeSecret] deletes it, [forgetLocalKey] runs, or a new key replaces
+     * this one. A registration seals it into `codeSeal`, and DAA keeps the first seal while the
+     * request waits, so a restart must not lose it.
+     *
+     * Needs no user authentication, so no biometric prompt is shown. Stored next to the key's
+     * registration record, encrypted with an Android Keystore key and bound to this key, and never
+     * backed up. A stored record that is corrupt, or belongs to another key, is replaced with a
+     * new secret rather than failing. A Keystore or storage failure never replaces it: it throws,
+     * and calling again returns the stored secret once the failure clears.
+     *
+     * Requires a prior explicit [resolveOrCreate] (or a [resolveExisting] that found a
+     * registration), like [thumbprint]. Throws:
+     * - [DaaSecureKeyError.ResolutionRequired]: not resolved, or the key under this identity was
+     *   replaced since.
+     * - [DaaSecureKeyError.SecureHardwareUnavailable]: the Keystore failed.
+     * - [DaaSecureKeyError.KeyAccessFailed]: the secret can't be read or stored.
+     *
+     * The returned array is a copy; never log it.
+     */
+    public suspend fun codeSecret(): ByteArray =
+        resolutionLock.withLock {
+            backend.codeSecret(identity, requireResolvedKeyMaterial())
+        }
+
+    /**
+     * Delete the stored code secret only when it equals [secret], the secret sent with the
+     * registration DAA just answered. A late answer to an older registration therefore can't delete
+     * a newer secret. Call it when DAA says no request is waiting for this key: the key is active
+     * or recovery-pending, the registration was refused, or the request expired, was cancelled, or
+     * was denied.
+     *
+     * Needs no resolution and no user authentication. Does nothing when no secret is stored, the
+     * stored one differs, or the key is gone. Throws [DaaSecureKeyError.SecureHardwareUnavailable]
+     * when the Keystore fails and [DaaSecureKeyError.KeyAccessFailed] when a matching secret can't
+     * be deleted; calling again finishes it.
+     */
+    public suspend fun deleteCodeSecret(secret: ByteArray) {
+        resolutionLock.withLock {
+            backend.deleteCodeSecret(identity, secret.copyOf())
+        }
+    }
+
+    /**
      * Record successful Circle registration for the explicitly resolved key, without
      * identifiers. This method performs no network call. SDK orchestration must
      * invoke it only after authoritative enrollment succeeds.
@@ -228,7 +305,10 @@ public class DaaSecureKey internal constructor(
      * explicitly.
      *
      * The biometric prompt is shown over [activity]. The SDK sets all of its text from the
-     * validated operation; the caller supplies none.
+     * validated operation; the caller supplies none. An `approve_device` input must be created
+     * with [DaaDeviceAuthorizationSigningInput.forDeviceApproval], which verifies the exact
+     * request body against its signed digest and derives the matching code from the request's
+     * sealed secret.
      */
     public suspend fun signDeviceAuthorization(
         signingInput: DaaDeviceAuthorizationSigningInput,
@@ -236,7 +316,13 @@ public class DaaSecureKey internal constructor(
     ): ByteArray {
         val authorizedKey = requireSigningAuthorized(signingInput.permitsPendingRegistration)
         requireProtectionSufficientFor(signingInput.operation)
-        return signExactBytes(signingInput.signingBytes(), activity, signingInput.operation, authorizedKey)
+        return signExactBytes(
+            signingInput.signingBytes(),
+            activity,
+            signingInput.operation,
+            authorizedKey,
+            signingInput.promptMatchingCode,
+        )
     }
 
     /**
@@ -316,19 +402,28 @@ public class DaaSecureKey internal constructor(
     /**
      * Signs with exactly [authorizedKey], the SPKI the signing gate authorized. The gate and the
      * signature are not one critical section -- a biometric prompt sits between them -- so the
-     * backend re-checks that key against the one it actually signs with, and a key replaced under
-     * the alias in between fails with [DaaSecureKeyError.ResolutionRequired] instead of signing.
+     * backend re-checks that key against the one it actually signs with, and a key forgotten and
+     * re-created in between fails with [DaaSecureKeyError.ResolutionRequired] instead of signing.
      */
     private suspend fun signExactBytes(
         exactBytes: ByteArray,
         activity: FragmentActivity,
         operation: String,
         authorizedKey: ByteArray,
+        promptMatchingCode: String? = null,
     ): ByteArray =
         signingLock.withLock {
             try {
                 EcdsaSignatureJose.rawRepresentation(
-                    backend.signDer(identity, protection, exactBytes, activity, operation, authorizedKey),
+                    backend.signDer(
+                        identity,
+                        protection,
+                        exactBytes,
+                        activity,
+                        operation,
+                        promptMatchingCode,
+                        authorizedKey,
+                    ),
                 )
             } catch (error: DaaSecureKeyException) {
                 throw error

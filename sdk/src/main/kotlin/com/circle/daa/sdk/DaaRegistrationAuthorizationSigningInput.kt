@@ -170,9 +170,12 @@ internal object DaaRegistrationAuthorizationSigningInputValidator {
     internal const val FLOW_TYP: String = "daa-registration-flow-authorization+jws"
     internal const val DEVICE_TYP: String = "daa-device-authorization+jws"
     private const val AUDIENCE = "circle-digital-asset-accounts"
-    private const val DEVICE_KEY_REGISTRATION_PATH = "/v1/accounts/auth/deviceKeyRegistration"
-    private const val EXPECTED_DISCRIMINATOR = "device_key_registration.v1"
-    private const val EXPECTED_SCHEMA_VERSION = 1L
+
+    // The device-key operation on the typed key-registration route. Both proofs
+    // name it; the body's `type` member (`deviceKey`) is covered by `body_sha256`.
+    private const val DEVICE_KEY_REGISTRATION_PATH = "/v1/accounts/auth/keys"
+    private const val EXPECTED_DISCRIMINATOR = "register_device_key"
+    private const val EXPECTED_SCHEMA_VERSION = 3L
     private const val UNCOMPRESSED_POINT_MARKER: Byte = 0x04
 
     internal fun valid(
