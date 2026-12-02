@@ -66,7 +66,7 @@ class AuthenticatorPolicyTest {
             strongBiometricUnavailableError(BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE),
         )
         assertEquals(
-            DaaSecureKeyError.AuthenticationFailed,
+            DaaSecureKeyError.StrongBiometricNotEnrolled,
             strongBiometricUnavailableError(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED),
         )
     }

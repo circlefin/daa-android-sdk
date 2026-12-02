@@ -44,14 +44,17 @@ import java.security.spec.ECGenParameterSpec
 // | ---------- | ----------------------------------------- | -------------------- |
 // | Lifetime   | durable, survives the app                 | one login attempt    |
 // | Scope      | environment, app, installation            | none; anonymous      |
-// | Storage    | Android Keystore, hardware-backed         | process memory only  |
+// | Storage    | Android Keystore, hardware-backed*        | process memory only  |
 // | Exported   | at Device Registration Complete           | at Prepare           |
 // | Selected   | after the Social Session response         | before Prepare       |
 // | Authorizes | DAA operations (X-Device-Authorization)   | Complete flow-key JWS  |
 //
+// * Software-tier only under the development Keystore profile (a debuggable app on
+//   the Android Emulator in Sandbox); see docs/secure-key.md.
+//
 // The contrast in the "Storage" row is the whole design, in both directions. The
 // AuthKey lives in the Keystore precisely because it is durable and must be
-// hardware-backed and non-exportable: it authorizes DAA operations for as long as
+// hardware-backed* and non-exportable: it authorizes DAA operations for as long as
 // the installation exists. This key is in-memory by design for the mirror-image
 // reason. A key in the Keystore is a key that outlives the attempt and acquires
 // an alias, a namespace, and a lifecycle — exactly the three things a per-attempt

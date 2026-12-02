@@ -37,10 +37,11 @@ import com.circle.daa.sdk.sca.internal.ScaConfigRules
  *   you is rejected by that backend call (error code 420068), before any `frameToken`
  *   exists, so the app is never launched with it. Without `redirectUri`, Circle opens a web
  *   ceremony that never returns to the app. The match is by exact string, so this value,
- *   the backend's, and the registered URI must be identical. [DaaScaApproveContract]
- *   requires an `https` App Link; a custom scheme is accepted for enrollment only, because
- *   any app can claim one, and that enrollment runs only where a browser offers an Auth Tab.
- *   At most 2048 characters, the longest Circle accepts.
+ *   the backend's, and the registered URI must be identical. Circle registers only `https`
+ *   App Links, because any app can claim a custom scheme. [DaaScaApproveContract] requires
+ *   `https`; enrollment still accepts a custom scheme Circle registered earlier, and runs it
+ *   only where a browser offers an Auth Tab. At most 2048 characters, the longest Circle
+ *   accepts.
  * @property circleOrigin The ceremony origin. Defaults to the [environment]'s. An explicit
  *   value reaches another Circle host: it must be a bare `https` origin (no port, path, query,
  *   fragment, or credentials) on `circle.com` or a subdomain of it, written exactly as Circle

@@ -47,5 +47,5 @@ allprojects {
     // what consumers read at runtime. Bump BOTH together — a unit test injects
     // this coordinate via the `daa.project.version` system property and fails the
     // build on drift (see sdk/build.gradle.kts, DaaSdkTest).
-    version = "0.6.0" // x-release-please-version
+    version = "0.8.0" // x-release-please-version
 }

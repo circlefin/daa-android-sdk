@@ -31,16 +31,19 @@ import org.junit.jupiter.api.Test
 class OperationAuthorizationPromptTest {
     /**
      * The cross-platform wording table. Both SDKs must produce these exact strings; the iOS SDK
-     * pins the same six. Keyed by the validated wire discriminator, never shown raw.
+     * pins the same nine. Keyed by the validated wire discriminator, never shown raw.
      */
     private val table =
         mapOf(
             DaaDeviceAuthorizationSigningInputValidator.TRANSFER to "Authorizing: transfer",
             DaaDeviceAuthorizationSigningInputValidator.WITHDRAWAL to "Authorizing: withdrawal",
+            DaaDeviceAuthorizationSigningInputValidator.CONTRACT_EXECUTION to "Authorizing: contract execution",
             DaaDeviceAuthorizationSigningInputValidator.CREATE_ACCOUNT to "Authorizing: account creation",
             DaaDeviceAuthorizationSigningInputValidator.REGISTER_DEVICE_KEY to "Authorizing: device registration",
             DaaDeviceAuthorizationSigningInputValidator.COMPLETE_SOCIAL_LOGIN to "Authorizing: sign-in",
             DaaDeviceAuthorizationSigningInputValidator.GET_DEVICE_CONTEXT to "Authorizing: device verification",
+            DaaDeviceAuthorizationSigningInputValidator.APPROVE_DEVICE to "Authorizing: device approval",
+            DaaDeviceAuthorizationSigningInputValidator.DENY_DEVICE to "Authorizing: device denial",
         )
 
     @Test
@@ -48,6 +51,22 @@ class OperationAuthorizationPromptTest {
         table.forEach { (operation, expected) ->
             assertEquals(expected, operationAuthorizationPrompt(operation))
         }
+    }
+
+    @Test
+    fun `device approval shows its code split in two groups of three`() {
+        assertEquals(
+            "Authorizing: device approval (032 286)",
+            operationAuthorizationPrompt(DaaDeviceAuthorizationSigningInputValidator.APPROVE_DEVICE, "032286"),
+        )
+    }
+
+    @Test
+    fun `only device approval shows a code`() {
+        assertEquals(
+            "Authorizing: device denial",
+            operationAuthorizationPrompt(DaaDeviceAuthorizationSigningInputValidator.DENY_DEVICE, "032286"),
+        )
     }
 
     @Test

@@ -161,13 +161,14 @@ public class DaaScaApproveContract(
  * has no result within [DaaScaConfig.enrollTimeoutMillis]. Launching while another ceremony
  * is open cancels that one and does not start this one.
  *
- * A custom-scheme [DaaScaConfig.redirectUri] is accepted here, but runs only in an Auth Tab,
- * where the browser returns the redirect to this app alone. Where no allowed browser offers an
- * Auth Tab, the ceremony fails [DaaScaError.Unsupported] with
+ * Circle registers only `https` App Links. A custom-scheme [DaaScaConfig.redirectUri] is still
+ * accepted here, so one Circle registered earlier keeps working, but it runs only in an Auth
+ * Tab, where the browser returns the redirect to this app alone. Where no allowed browser offers
+ * an Auth Tab, the ceremony fails [DaaScaError.Unsupported] with
  * [DaaScaUnsupportedReason.InsecureRedirect] before anything opens: in a Custom Tab any app
- * that declares the scheme could read the response or replace the result. Prefer an `https`
- * App Link, which can also fall back to a Custom Tab; that fallback is only as safe as the
- * App Link's verification for your app (see [DaaScaCallbackActivity]).
+ * that declares the scheme could read the response or replace the result. An `https` App Link
+ * can also fall back to a Custom Tab; that fallback is only as safe as the App Link's
+ * verification for your app (see [DaaScaCallbackActivity]).
  */
 public class DaaScaEnrollContract(
     private val config: DaaScaConfig,

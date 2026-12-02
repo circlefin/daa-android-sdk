@@ -29,7 +29,14 @@ public final class com/circle/daa/sdk/DaaAuthKeyResolution : java/lang/Enum {
 }
 
 public final class com/circle/daa/sdk/DaaDeviceAuthorizationSigningInput {
+	public static final field Companion Lcom/circle/daa/sdk/DaaDeviceAuthorizationSigningInput$Companion;
 	public fun <init> ([B)V
+	public synthetic fun <init> ([BLcom/circle/daa/sdk/DeviceApprovalCheck;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public static final fun forDeviceApproval ([B[B[BLjava/lang/String;)Lcom/circle/daa/sdk/DaaDeviceAuthorizationSigningInput;
+}
+
+public final class com/circle/daa/sdk/DaaDeviceAuthorizationSigningInput$Companion {
+	public final fun forDeviceApproval ([B[B[BLjava/lang/String;)Lcom/circle/daa/sdk/DaaDeviceAuthorizationSigningInput;
 }
 
 public final class com/circle/daa/sdk/DaaEnvironment : java/lang/Enum {
@@ -39,11 +46,6 @@ public final class com/circle/daa/sdk/DaaEnvironment : java/lang/Enum {
 	public final fun getWireValue ()Ljava/lang/String;
 	public static fun valueOf (Ljava/lang/String;)Lcom/circle/daa/sdk/DaaEnvironment;
 	public static fun values ()[Lcom/circle/daa/sdk/DaaEnvironment;
-}
-
-public final class com/circle/daa/sdk/DaaPrepareReceiptSignature {
-	public static final field INSTANCE Lcom/circle/daa/sdk/DaaPrepareReceiptSignature;
-	public final fun verify ([B[B[B)Z
 }
 
 public final class com/circle/daa/sdk/DaaRegisteredAuthKey {
@@ -99,6 +101,9 @@ public final class com/circle/daa/sdk/DaaSecureKey {
 	public synthetic fun <init> (Landroid/content/Context;Lcom/circle/daa/sdk/DaaAuthKeyIdentity;Lcom/circle/daa/sdk/DaaAuthKeyProtection;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun acknowledgeRegistration (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun acknowledgeRegistration (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun codeSecret (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun deleteCodeSecret ([BLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun forgetLocalKey (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun publicKeySpkiBase64Url (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun resolveExisting (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun resolveOrCreate (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -120,6 +125,7 @@ public final class com/circle/daa/sdk/DaaSecureKeyError : java/lang/Enum {
 	public static final field KeyMetadataUnavailable Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field KeyMetadataVersionUnsupported Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field KeyNotFound Lcom/circle/daa/sdk/DaaSecureKeyError;
+	public static final field MatchingCodeMismatch Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field ProtectionMismatch Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field ProtectionUnavailable Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field PublicKeyUnavailable Lcom/circle/daa/sdk/DaaSecureKeyError;
@@ -128,6 +134,7 @@ public final class com/circle/daa/sdk/DaaSecureKeyError : java/lang/Enum {
 	public static final field SigningAlgorithmUnavailable Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field SigningFailed Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field SigningInputExpired Lcom/circle/daa/sdk/DaaSecureKeyError;
+	public static final field StrongBiometricNotEnrolled Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static final field UserCancelled Lcom/circle/daa/sdk/DaaSecureKeyError;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lcom/circle/daa/sdk/DaaSecureKeyError;

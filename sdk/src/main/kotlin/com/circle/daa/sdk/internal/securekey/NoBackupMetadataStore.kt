@@ -31,13 +31,21 @@ private const val TAG = "NoBackupMetadataStore"
 /**
  * Durable string metadata rooted in [Context.noBackupFilesDir].
  *
- * AuthKey metadata is not secret, but it is security state: restoring it without the
+ * AuthKey metadata is not secret in plaintext (the one secret kept here, the add-a-device code
+ * secret, is stored encrypted), but it is security state: restoring it without the
  * corresponding Android Keystore key must not make a restored installation appear to have
  * a previously configured key. The store therefore shares the Keystore key's backup boundary.
+ *
+ * A file that can't be parsed throws on every read and write, so a protection record or
+ * registration marker is never silently dropped. [discardMalformed] opts a store out of that:
+ * an unparsable file then reads as empty and the next write replaces it. Only for a store whose
+ * records are all replaceable (the code secrets). A file that exists but can't be read always
+ * throws, in every store; only a missing file reads as empty.
  */
 internal class NoBackupMetadataStore(
     context: Context,
     private val name: String,
+    private val discardMalformed: Boolean = false,
 ) {
     private val file = File(context.noBackupFilesDir, name)
     private val atomicFile = AtomicFile(file)
@@ -84,8 +92,22 @@ internal class NoBackupMetadataStore(
             val properties = Properties()
             atomicFile.openRead().use(properties::load)
             properties.stringPropertyNames().associateWith(properties::getProperty).toMutableMap()
-        } catch (_: FileNotFoundException) {
+        } catch (error: FileNotFoundException) {
+            // FileInputStream reports a file it can't open (permission denied) the same way as a
+            // missing one. Only a missing file is an empty store: reading an unreadable one as empty
+            // would let the next write replace every record in it.
+            if (file.exists()) throw IllegalStateException("Unable to read AuthKey metadata", error)
             linkedMapOf()
+        } catch (error: IllegalArgumentException) {
+            // Properties.load reports a malformed \uXXXX escape this way; I/O failures are IOExceptions.
+            if (discardMalformed) {
+                linkedMapOf()
+            } else {
+                throw IllegalStateException(
+                    "Unable to read AuthKey metadata",
+                    error,
+                )
+            }
         } catch (error: Exception) {
             throw IllegalStateException("Unable to read AuthKey metadata", error)
         }

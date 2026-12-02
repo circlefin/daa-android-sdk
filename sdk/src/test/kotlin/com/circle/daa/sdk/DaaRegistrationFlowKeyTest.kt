@@ -232,12 +232,12 @@ class DaaRegistrationFlowKeyTest {
             }
         val payload =
             "{\"aud\":\"circle-digital-asset-accounts\"," +
-                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/deviceKeyRegistration\"," +
-                "\"discriminator\":\"device_key_registration.v1\"," +
+                "\"body_sha256\":\"$digest\",\"canonical_path\":\"/v1/accounts/auth/keys\"," +
+                "\"discriminator\":\"register_device_key\"," +
                 "\"exp\":${iat + 300},\"iat\":$iat,\"idempotency_key\":\"01234567-89ab-cdef-0123-456789abcdef\"," +
                 "\"jti\":\"fedcba98-7654-3210-fedc-ba9876543210\",\"method\":\"POST\"," +
                 registrationBinding +
-                "\"schema_version\":1}"
+                "\"schema_version\":3}"
         return "${Base64Url.encode(header.toByteArray())}.${Base64Url.encode(payload.toByteArray())}".toByteArray()
     }
 }
